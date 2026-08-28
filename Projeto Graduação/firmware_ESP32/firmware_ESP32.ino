@@ -1,4 +1,5 @@
 #include <WiFi.h>        // Suporte a conexao wifi
+#include <WiFiManager.h> // Suporte a provisionamento de Wi-Fi via portal cativo (lib "WiFiManager" de tzapu)
 #include <HTTPClient.h>  // Suporte a requisicao http
 #include <MFRC522.h>     // Suporte ao RFID, detector de cartao
 #include <SPI.h>         // Suporte ao barramento
@@ -35,10 +36,18 @@ const int LED_OFF = HIGH;
 const int input_rele = 15;
 const int input_rele2 = 0;
 
+// Botão físico para "esquecer" a rede Wi-Fi salva e abrir o portal de
+// configuração do WiFiManager de novo. Ligar um botão entre esse pino e
+// o GND (usa o pull-up interno do ESP32, então pressionado = LOW).
+const int BOTAO_RESET_WIFI = 4;
+const unsigned long BOTAO_RESET_TEMPO = 3000; // ms segurando para resetar
+
 bool releOpen = false;
 
-const char* SSID = "D'Erick"; //Repetidor
-const char* PASSWORD = "marrombombom"; //repetidorchines
+// SSID/senha não ficam mais fixos no código: o WiFiManager guarda as
+// credenciais na flash do ESP32 depois que o usuário configura pelo
+// portal cativo (veja conecta_wifi() e configModeCallback()).
+WiFiManager wm;
 
 std::vector<String> listaAcesso;
 
@@ -46,9 +55,9 @@ const char* ntpServer = "pool.ntp.org";
 WiFiUDP ntpUDP;
 NTPClient timeClient(ntpUDP, ntpServer, (-3600*3));
 
-const char* url_cadastrar_tag = "http://10.196.75.9:5050/cadastro_tag";
-const char* url_verificar_tag = "http://10.196.75.9:5050/verificar_tag";
-const char* url_registro_log  = "http://10.196.75.9:5050/registro_log";
+const char* url_cadastrar_tag = "http://10.82.177.9:5050/cadastro_tag";
+const char* url_verificar_tag = "http://10.82.177.9:5050/verificar_tag";
+const char* url_registro_log  = "http://10.82.177.9:5050/registro_log";
 
 String tag_mestre = "95A296BB";
 bool god_mode = false;
@@ -113,12 +122,12 @@ bool pzem004() {
 
   // Check if the data is valid
   // Print the values to the Serial console
-  CONSOLE_SERIAL.print("Voltage: ");           CONSOLE_SERIAL.print(voltage, 2);   CONSOLE_SERIAL.println("V");
-  CONSOLE_SERIAL.print("Corrente: ");          CONSOLE_SERIAL.print(current, 2);   CONSOLE_SERIAL.println("A");
-  CONSOLE_SERIAL.print("Potênciar: ");         CONSOLE_SERIAL.print(power, 2);     CONSOLE_SERIAL.println("W");
-  CONSOLE_SERIAL.print("Consumo: ");           CONSOLE_SERIAL.print(energy, 2);    CONSOLE_SERIAL.println("kWh");
-  CONSOLE_SERIAL.print("Frequência: ");        CONSOLE_SERIAL.print(frequency, 2); CONSOLE_SERIAL.println("Hz");
-  CONSOLE_SERIAL.print("Fator de Potência: "); CONSOLE_SERIAL.println(pf, 2);
+  CONSOLE_SERIAL.print("Voltage: ");      CONSOLE_SERIAL.print(voltage);      CONSOLE_SERIAL.println("V");
+  CONSOLE_SERIAL.print("Current: ");      CONSOLE_SERIAL.print(current);      CONSOLE_SERIAL.println("A");
+  CONSOLE_SERIAL.print("Power: ");        CONSOLE_SERIAL.print(power);        CONSOLE_SERIAL.println("W");
+  CONSOLE_SERIAL.print("Energy: ");       CONSOLE_SERIAL.print(energy,3);     CONSOLE_SERIAL.println("kWh");
+  CONSOLE_SERIAL.print("Frequency: ");    CONSOLE_SERIAL.print(frequency, 1); CONSOLE_SERIAL.println("Hz");
+  CONSOLE_SERIAL.print("PF: ");           CONSOLE_SERIAL.println(pf);
 
   CONSOLE_SERIAL.println();
 
@@ -130,17 +139,32 @@ bool pzem004() {
 }
 
 
+// Chamado pelo WiFiManager quando não há rede salva (ou ela falhou) e o
+// ESP32 abriu o próprio ponto de acesso para configuração.
+void configModeCallback(WiFiManager *myWiFiManager) {
+  Serial.println("Sem rede configurada ou falha ao conectar.");
+  Serial.println("Conecte-se ao Wi-Fi \"" + String(myWiFiManager->getConfigPortalSSID()) +
+                  "\" e abra 192.168.4.1 para configurar a rede de casa.");
+  // Azul aceso fixo enquanto o portal de configuração estiver aberto
+  digitalWrite(led_azul, LED_ON);
+}
+
 void conecta_wifi() {
-  WiFi.begin(SSID, PASSWORD);
-  Serial.print("Conectando ao Wi-Fi");
-  while (WiFi.status() != WL_CONNECTED) {
-    Serial.print(".");
-    // Azul piscando enquanto conecta ao Wi-Fi
-    digitalWrite(led_azul, LED_ON);
-    delay(500);
-    digitalWrite(led_azul, LED_OFF);
-    delay(500);
+  wm.setAPCallback(configModeCallback);
+
+  // Tenta conectar com a rede salva na flash. Se não houver rede salva,
+  // ou a conexão falhar, o ESP32 abre um Wi-Fi próprio ("Tomada-TCC-Setup")
+  // com portal cativo: o usuário conecta o celular nele, digita o SSID e
+  // a senha da rede de casa, e o WiFiManager salva isso na flash para as
+  // próximas vezes.
+  bool conectado = wm.autoConnect("Tomada-TCC-Setup");
+
+  if (!conectado) {
+    Serial.println("Não foi possível conectar (tempo do portal esgotado). Reiniciando...");
+    delay(1000);
+    ESP.restart();
   }
+
   Serial.println("\nConectado! IP: " + WiFi.localIP().toString());
   // Conectado: azul apaga (ele só volta a acender no god mode)
   digitalWrite(led_azul, LED_OFF);
@@ -165,6 +189,7 @@ void setup() {
   pinMode(led_azul, OUTPUT);
   pinMode(input_rele, OUTPUT);
   pinMode(input_rele2, OUTPUT);
+  pinMode(BOTAO_RESET_WIFI, INPUT_PULLUP);
 
   // Garante que os 3 LEDs iniciam apagados (anodo comum = HIGH apagado)
   digitalWrite(led_vermelho, LED_OFF);
@@ -178,6 +203,25 @@ void setup() {
 }
 
 void loop() {
+  // Botão de reset do Wi-Fi: se segurar pressionado por
+  // BOTAO_RESET_TEMPO, apaga a rede salva e reinicia no modo de
+  // configuração (portal cativo). Fica no topo do loop para ser checado
+  // em toda iteração, mesmo quando não há cartão RFID presente.
+  static unsigned long botao_pressionado_desde = 0;
+  if (digitalRead(BOTAO_RESET_WIFI) == LOW) {
+    if (botao_pressionado_desde == 0) {
+      botao_pressionado_desde = millis();
+    } else if (millis() - botao_pressionado_desde > BOTAO_RESET_TEMPO) {
+      Serial.println("Botão segurado: apagando rede Wi-Fi salva e reiniciando...");
+      digitalWrite(led_azul, LED_ON);
+      wm.resetSettings();
+      delay(500);
+      ESP.restart();
+    }
+  } else {
+    botao_pressionado_desde = 0;
+  }
+
   if (!mfrc522.PICC_IsNewCardPresent() || !mfrc522.PICC_ReadCardSerial()) {
     if (acesso == true) {
     } else {
